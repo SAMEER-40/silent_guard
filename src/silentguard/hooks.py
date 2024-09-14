@@ -201,7 +201,7 @@ def _local_trace(frame: FrameType, event: str, arg: Any) -> Any:
     if event == "exception" and arg is not None:
         exc_type, exc_value, _tb = arg
         exc_type_name = exc_type.__name__ if exc_type else "Unknown"
-        exc_repr = str(exc_value)[:100] if exc_value else ""
+        exc_repr = str(exc_value)[:200] if exc_value else ""
         with _trace_lock:
             for session in _trace_sessions.values():
                 try:

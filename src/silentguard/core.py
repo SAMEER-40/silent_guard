@@ -37,10 +37,6 @@ from .utils import (
 # ═══════════════════════════════════════════════════════════════════════
 
 
-# TODO: add configurable exception type skip-list
-# TODO: consider adding frame-depth limit for performance
-
-
 class GuardSession:
     """A single instrumentation session that collects guard events.
 

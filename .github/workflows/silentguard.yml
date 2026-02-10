@@ -1,0 +1,50 @@
+name: SilentGuard
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        required: false
+        type: string
+        default: "3.12"
+      fail-on:
+        required: false
+        type: string
+        default: "high"
+
+jobs:
+  silentguard:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .[test]
+
+      - name: Run SilentGuard audit (SARIF)
+        run: |
+          silentguard ci . --output silentguard-audit.sarif --fail-on=${{ inputs.fail-on }}
+
+      - name: Run SilentGuard test plugin (SARIF)
+        run: |
+          silentguard test --format sarif --output silentguard-test.sarif --fail-on=${{ inputs.fail-on }} -q
+
+      - name: Upload audit SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: silentguard-audit.sarif
+
+      - name: Upload test SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: silentguard-test.sarif

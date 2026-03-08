@@ -31,7 +31,20 @@ ENV/
 .coverage
 htmlcov/
 .mypy_cache/
+.ruff_cache/
 
 # OS
 .DS_Store
 Thumbs.db
+
+# Reports
+*.html
+!README.md
+!CHANGELOG.md
+
+# Local-only scripts and generated artifacts
+setup_history.*
+demo_report.*
+order_log.txt
+*_output*.txt
+trace_result.txt

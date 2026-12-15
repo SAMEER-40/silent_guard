@@ -10,9 +10,9 @@ Public API
 * ``Confidence``    – HIGH / MEDIUM / LOW confidence levels.
 """
 
-from .core import GuardConfig, GuardSession
+from .core import GuardSession
 from .decorators import guard
-from .utils import Confidence, EventKind, GuardEvent
+from .utils import Confidence, EventKind, GuardConfig, GuardEvent
 
 __all__ = [
     "guard",

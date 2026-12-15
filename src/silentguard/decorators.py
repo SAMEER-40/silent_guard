@@ -24,7 +24,7 @@ import functools
 import inspect
 import threading
 from collections.abc import Callable
-from typing import Any, TypeVar, overload
+from typing import Any, Literal, TypeVar, overload
 
 from .core import GuardConfig, GuardSession
 from .reporter import create_reporter
@@ -106,14 +106,14 @@ class guard:
 
     def __enter__(self) -> GuardSession:
         ctx = self._make_context()
-        stack: list[_GuardContext] = getattr(self._ctx_local, "stack", None)
+        stack: list[_GuardContext] | None = getattr(self._ctx_local, "stack", None)
         if stack is None:
             stack = []
             self._ctx_local.stack = stack
         stack.append(ctx)
         return ctx.__enter__()
 
-    def __exit__(self, *exc_info: object) -> bool:
+    def __exit__(self, *exc_info: object) -> Literal[False]:
         stack: list[_GuardContext] | None = getattr(self._ctx_local, "stack", None)
         if stack:
             ctx = stack.pop()
@@ -150,7 +150,7 @@ class _GuardContext:
         self._session.start()
         return self._session
 
-    def __exit__(self, *exc_info: object) -> bool:
+    def __exit__(self, *exc_info: object) -> Literal[False]:
         _ = exc_info
         if self._session is not None:
             self._session.stop()

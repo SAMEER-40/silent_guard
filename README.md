@@ -126,6 +126,25 @@ def test_pure_function(silentguard):
     assert silentguard.events == []
 ```
 
+## Sample Output
+
+Running `silentguard audit examples/risky_example.py` produces:
+
+```text
+┌─ 🔍 SilentGuard Audit ──┐
+│ Findings: 7             │
+│ HIGH 4  MEDIUM 2  LOW 1 │
+└─────────────────────────┘
+  #  File                       Line  Category             Confidence  Description
+  1  examples/risky_example.py     3  network_import       LOW         Import of networking module `socket`.
+  2  examples/risky_example.py    10  bare_except          HIGH        Bare `except:` catches all exceptions...
+  3  examples/risky_example.py    15  silent_broad_except  HIGH        Broad `except Exception` with no handling...
+  4  examples/risky_example.py    18  dangerous_call       HIGH        Call to `os.system()` may execute arbitrary code...
+  5  examples/risky_example.py    22  dangerous_call       HIGH        Call to `subprocess.run()` may execute arbitrary code...
+  6  examples/risky_example.py    23  broad_except         MEDIUM      Broad `except Exception` may hide unexpected errors.
+  7  examples/risky_example.py    31  global_mutation      MEDIUM      `global counter` — function mutates module-level state.
+```
+
 ## What It Detects
 
 | Category | Detection Method | Confidence |
@@ -188,6 +207,11 @@ disabled_scan = []
 [output]
 report_format = "terminal"
 ```
+
+Valid category values:
+
+- **`disabled_events` (runtime):** `suppressed_exception`, `file_io`, `network_call`, `subprocess_exec`, `env_mutation`, `thread_spawn`, `asyncio_side_effect`
+- **`disabled_scan` (static audit):** `bare_except`, `silent_broad_except`, `broad_except`, `dangerous_call`, `global_mutation`, `network_import`
 
 All options can also be passed to `@guard(...)` or `with guard(...)`:
 
@@ -267,11 +291,12 @@ git clone https://github.com/SAMEER-40/silent_guard.git
 cd silent_guard
 pip install -e ".[dev]"
 
-# Run tests
+# Run tests (use --no-cov if coverage C-tracer is unavailable)
 pytest
+pytest --no-cov
 
-# Run with SilentGuard's own plugin
-pytest --silentguard
+# Run SilentGuard against your own project's tests
+silentguard test -- -q
 
 # Type checking
 mypy src/

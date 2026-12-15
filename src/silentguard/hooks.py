@@ -83,8 +83,12 @@ _trace_lock = threading.Lock()
 _original_trace: Any = None
 _trace_backend: str | None = None
 
+def _get_monitoring() -> Any:
+    return getattr(sys, "monitoring", None)
+
+
 _HAS_MONITORING = hasattr(sys, "monitoring")
-_MONITORING_TOOL_ID = getattr(sys.monitoring, "PROFILER_ID", 2) if _HAS_MONITORING else 0
+_MONITORING_TOOL_ID: int = getattr(_get_monitoring(), "PROFILER_ID", 2) if _HAS_MONITORING else 0
 _active_monitoring_tool_id: int | None = None
 _monitoring_active: bool = False
 
@@ -316,7 +320,8 @@ def _monitoring_on_start(code: Any, offset: int) -> Any:
     if not _trace_sessions:
         return None
     if "/silentguard/" in code.co_filename.replace("\\", "/"):
-        return getattr(sys.monitoring, "DISABLE", None)
+        monitoring = _get_monitoring()
+        return getattr(monitoring, "DISABLE", None) if monitoring is not None else None
 
     frame = _monitoring_enter(code)
     if code.co_flags & _CO_ASYNC_FRAME_FLAGS:
@@ -541,13 +546,13 @@ def _install_asyncio_hooks() -> None:
         )
         _original_loop_stop(self)
 
-    asyncio.create_task = _create_task_wrapper
-    asyncio.ensure_future = _ensure_future_wrapper
-    asyncio.new_event_loop = _new_event_loop_wrapper
-    asyncio.set_event_loop = _set_event_loop_wrapper
-    asyncio.BaseEventLoop.set_debug = _loop_set_debug_wrapper
-    asyncio.BaseEventLoop.close = _loop_close_wrapper
-    asyncio.BaseEventLoop.stop = _loop_stop_wrapper
+    setattr(asyncio, "create_task", _create_task_wrapper)
+    setattr(asyncio, "ensure_future", _ensure_future_wrapper)
+    setattr(asyncio, "new_event_loop", _new_event_loop_wrapper)
+    setattr(asyncio, "set_event_loop", _set_event_loop_wrapper)
+    setattr(asyncio.BaseEventLoop, "set_debug", _loop_set_debug_wrapper)
+    setattr(asyncio.BaseEventLoop, "close", _loop_close_wrapper)
+    setattr(asyncio.BaseEventLoop, "stop", _loop_stop_wrapper)
 
     _asyncio_hooks_installed = True
 
@@ -558,21 +563,24 @@ def _uninstall_asyncio_hooks() -> None:
     if not _asyncio_hooks_installed:
         return
 
-    asyncio.create_task = _original_asyncio_create_task
-    asyncio.ensure_future = _original_asyncio_ensure_future
-    asyncio.new_event_loop = _original_asyncio_new_event_loop
-    asyncio.set_event_loop = _original_asyncio_set_event_loop
-    asyncio.BaseEventLoop.set_debug = _original_loop_set_debug
-    asyncio.BaseEventLoop.close = _original_loop_close
-    asyncio.BaseEventLoop.stop = _original_loop_stop
+    setattr(asyncio, "create_task", _original_asyncio_create_task)
+    setattr(asyncio, "ensure_future", _original_asyncio_ensure_future)
+    setattr(asyncio, "new_event_loop", _original_asyncio_new_event_loop)
+    setattr(asyncio, "set_event_loop", _original_asyncio_set_event_loop)
+    setattr(asyncio.BaseEventLoop, "set_debug", _original_loop_set_debug)
+    setattr(asyncio.BaseEventLoop, "close", _original_loop_close)
+    setattr(asyncio.BaseEventLoop, "stop", _original_loop_stop)
 
     _asyncio_hooks_installed = False
 
 
 def _acquire_monitoring_tool_id() -> int | None:
+    monitoring = _get_monitoring()
+    if monitoring is None:
+        return None
     candidates: list[int] = []
     for attr in ("PROFILER_ID", "DEBUGGER_ID"):
-        val = getattr(sys.monitoring, attr, None)
+        val = getattr(monitoring, attr, None)
         if isinstance(val, int) and val not in candidates:
             candidates.append(val)
     for fallback in (2, 3, 4, 5, 0):
@@ -580,12 +588,13 @@ def _acquire_monitoring_tool_id() -> int | None:
             candidates.append(fallback)
     for tid in candidates:
         try:
-            if getattr(sys.monitoring, "get_tool", lambda _t: None)(tid) is not None:
+            get_tool = getattr(monitoring, "get_tool", None)
+            if callable(get_tool) and get_tool(tid) is not None:
                 continue
         except Exception:
             pass
         try:
-            sys.monitoring.use_tool_id(tid, "silentguard")
+            monitoring.use_tool_id(tid, "silentguard")
             return tid
         except Exception:
             continue
@@ -599,29 +608,31 @@ def _install_trace() -> None:
     global _monitoring_active
     global _active_monitoring_tool_id
 
-    if _HAS_MONITORING and hasattr(sys.monitoring.events, "RAISE"):
+    monitoring = _get_monitoring() if _HAS_MONITORING else None
+    if monitoring is not None and hasattr(monitoring.events, "RAISE"):
         tool_id = _acquire_monitoring_tool_id()
         if tool_id is not None:
             try:
-                sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_START, _monitoring_on_start)
-                sys.monitoring.register_callback(tool_id, sys.monitoring.events.RAISE, _monitoring_on_raise)
-                sys.monitoring.register_callback(tool_id, sys.monitoring.events.RERAISE, _monitoring_on_raise)
-                sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_RETURN, _monitoring_on_return)
-                sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_UNWIND, _monitoring_on_return)
+                events = monitoring.events
+                monitoring.register_callback(tool_id, events.PY_START, _monitoring_on_start)
+                monitoring.register_callback(tool_id, events.RAISE, _monitoring_on_raise)
+                monitoring.register_callback(tool_id, events.RERAISE, _monitoring_on_raise)
+                monitoring.register_callback(tool_id, events.PY_RETURN, _monitoring_on_return)
+                monitoring.register_callback(tool_id, events.PY_UNWIND, _monitoring_on_return)
                 event_set = (
-                    sys.monitoring.events.PY_START
-                    | sys.monitoring.events.RAISE
-                    | sys.monitoring.events.RERAISE
-                    | sys.monitoring.events.PY_RETURN
-                    | sys.monitoring.events.PY_UNWIND
+                    events.PY_START
+                    | events.RAISE
+                    | events.RERAISE
+                    | events.PY_RETURN
+                    | events.PY_UNWIND
                 )
-                sys.monitoring.set_events(tool_id, event_set)
+                monitoring.set_events(tool_id, event_set)
                 _active_monitoring_tool_id = tool_id
                 _trace_backend = "monitoring"
                 _monitoring_active = True
             except Exception:
                 try:
-                    sys.monitoring.free_tool_id(tool_id)
+                    monitoring.free_tool_id(tool_id)
                 except Exception:
                     pass
                 _active_monitoring_tool_id = None
@@ -645,17 +656,20 @@ def _uninstall_trace() -> None:
     global _active_monitoring_tool_id
 
     if _trace_backend == "monitoring" and _monitoring_active:
+        monitoring = _get_monitoring()
         tool_id = _MONITORING_TOOL_ID if _active_monitoring_tool_id is None else _active_monitoring_tool_id
-        try:
-            sys.monitoring.set_events(tool_id, 0)
-            sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_START, None)
-            sys.monitoring.register_callback(tool_id, sys.monitoring.events.RAISE, None)
-            sys.monitoring.register_callback(tool_id, sys.monitoring.events.RERAISE, None)
-            sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_RETURN, None)
-            sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_UNWIND, None)
-            sys.monitoring.free_tool_id(tool_id)
-        except Exception:
-            pass
+        if monitoring is not None:
+            try:
+                events = monitoring.events
+                monitoring.set_events(tool_id, 0)
+                monitoring.register_callback(tool_id, events.PY_START, None)
+                monitoring.register_callback(tool_id, events.RAISE, None)
+                monitoring.register_callback(tool_id, events.RERAISE, None)
+                monitoring.register_callback(tool_id, events.PY_RETURN, None)
+                monitoring.register_callback(tool_id, events.PY_UNWIND, None)
+                monitoring.free_tool_id(tool_id)
+            except Exception:
+                pass
         _active_monitoring_tool_id = None
         _monitoring_active = False
         _trace_backend = None

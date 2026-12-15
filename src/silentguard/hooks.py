@@ -676,7 +676,7 @@ def _uninstall_trace() -> None:
 
     if _trace_backend == "trace" or _trace_backend is None:
         sys.settrace(_original_trace)
-        threading.settrace(_original_trace)  # type: ignore[arg-type]
+        threading.settrace(_original_trace)
         _original_trace = None
         _trace_backend = None
 

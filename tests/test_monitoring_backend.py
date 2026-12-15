@@ -38,3 +38,23 @@ def test_monitoring_callbacks_no_crash_without_sessions():
     hooks._monitoring_on_start(code, 0)
     hooks._monitoring_on_raise(code, 0, ValueError("x"))
     hooks._monitoring_on_return(code, 0, None)
+
+
+def test_monitoring_pop_matches_code_on_mismatch():
+    class Code:
+        def __init__(self, name: str) -> None:
+            self.co_filename = "app.py"
+            self.co_name = name
+            self.co_firstlineno = 1
+            self.co_flags = 0
+
+    c1 = Code("outer")
+    c2 = Code("inner")
+    hooks._monitoring_state_local.state = hooks._MonitoringState()
+    hooks._monitoring_enter(c1)
+    hooks._monitoring_enter(c2)
+
+    popped = hooks._monitoring_pop(c1)
+    assert popped is not None and popped.code is c1
+    assert len(hooks._ensure_monitoring_state().stack) == 1
+    assert hooks._ensure_monitoring_state().stack[0].code is c2

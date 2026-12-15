@@ -60,3 +60,34 @@ def test_merge_cli_overrides_wins_over_config():
     assert merged.report_format == "html"
     assert merged.output_path == "out.html"
     assert merged.detect_suppressed_exceptions is False
+
+
+def test_load_guard_config_output_and_allowlists(tmp_path):
+    cfg_file = tmp_path / ".silentguardrc"
+    cfg_file.write_text(
+        """
+        [runtime]
+        thread_local = true
+        deduplicate_events = false
+
+        [filters]
+        allowed_file_patterns = [".log"]
+        allowed_network_hosts = ["localhost"]
+
+        [output]
+        report_format = "markdown"
+        output_path = "sg.md"
+        """,
+        encoding="utf-8",
+    )
+    cfg = load_guard_config(str(cfg_file))
+    assert cfg.thread_local is True
+    assert cfg.deduplicate_events is False
+    assert cfg.allowed_file_patterns == [".log"]
+    assert cfg.allowed_network_hosts == ["localhost"]
+    assert cfg.report_format == "markdown"
+    assert cfg.output_path == "sg.md"
+
+    merged = merge_cli_overrides(cfg, report_format=None, output_path=None)
+    assert merged.report_format == "markdown"
+    assert merged.output_path == "sg.md"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-import runpy
+import subprocess
 import sys
 
 import pytest
@@ -21,15 +21,14 @@ def test_package_exports():
     assert "GuardConfig" in silentguard.__all__
 
 
-def test_module_entrypoint_invokes_app(monkeypatch):
-    called = {"ok": False}
-
-    def fake_app():
-        called["ok"] = True
-
-    monkeypatch.setattr("silentguard.cli.app", fake_app)
-    runpy.run_module("silentguard", run_name="__main__")
-    assert called["ok"]
+def test_module_entrypoint_invokes_app():
+    result = subprocess.run(
+        [sys.executable, "-m", "silentguard", "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "silentguard, version" in result.stdout
 
 
 def test_guard_decorator_type_errors():

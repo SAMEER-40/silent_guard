@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
+import tomllib
+from collections import Counter
+from pathlib import Path
 from typing import Any
 
-import tomllib
-
-from .utils import Confidence, GuardConfig
+from .utils import Confidence, GuardConfig, ScanFinding
 
 
 def discover_config_path(start_dir: str | None = None) -> str | None:
@@ -33,6 +35,7 @@ def load_guard_config(config_path: str | None) -> GuardConfig:
     _apply_runtime_flags(cfg, raw)
     _apply_filter_flags(cfg, raw)
     _apply_category_flags(cfg, raw)
+    _apply_output_flags(cfg, raw)
     return cfg
 
 
@@ -68,6 +71,8 @@ def _apply_runtime_flags(cfg: GuardConfig, raw: dict[str, Any]) -> None:
         "detect_global_mutation",
         "detect_threading",
         "detect_asyncio",
+        "thread_local",
+        "deduplicate_events",
     ]
     for src in sources:
         if not isinstance(src, dict):
@@ -84,14 +89,32 @@ def _apply_filter_flags(cfg: GuardConfig, raw: dict[str, Any]) -> None:
             continue
         files = src.get("ignore_file_patterns") or src.get("files")
         funcs = src.get("ignore_function_patterns") or src.get("functions")
+        allowed_files = src.get("allowed_file_patterns")
+        allowed_hosts = src.get("allowed_network_hosts")
         min_conf = src.get("min_confidence")
 
         if isinstance(files, list):
             cfg.ignore_file_patterns = [str(x) for x in files]
         if isinstance(funcs, list):
             cfg.ignore_function_patterns = [str(x) for x in funcs]
+        if isinstance(allowed_files, list):
+            cfg.allowed_file_patterns = [str(x) for x in allowed_files]
+        if isinstance(allowed_hosts, list):
+            cfg.allowed_network_hosts = [str(x) for x in allowed_hosts]
         if isinstance(min_conf, str):
             cfg.min_confidence = _parse_confidence(min_conf)
+
+
+def _apply_output_flags(cfg: GuardConfig, raw: dict[str, Any]) -> None:
+    for src in (raw, raw.get("output", {})):
+        if not isinstance(src, dict):
+            continue
+        fmt = src.get("report_format") or src.get("format")
+        out = src.get("output_path") or src.get("output")
+        if isinstance(fmt, str) and fmt.strip():
+            cfg.report_format = fmt.strip().lower()
+        if isinstance(out, str) and out.strip():
+            cfg.output_path = out.strip()
 
 
 def _apply_category_flags(cfg: GuardConfig, raw: dict[str, Any]) -> None:
@@ -126,3 +149,67 @@ def _parse_confidence(value: str) -> Confidence:
     if v == "medium":
         return Confidence.MEDIUM
     return Confidence.LOW
+
+
+def _finding_fingerprint(finding: ScanFinding) -> tuple[str, str, str, str]:
+    try:
+        rel = os.path.relpath(finding.file, os.getcwd())
+    except ValueError:
+        rel = finding.file
+    norm_file = rel.replace("\\", "/")
+    return (
+        norm_file,
+        finding.category,
+        finding.function or "",
+        finding.snippet.strip(),
+    )
+
+
+def save_baseline(findings: list[ScanFinding], path: str) -> None:
+    """Persist static audit finding fingerprints to a JSON baseline file."""
+    counts = Counter(_finding_fingerprint(f) for f in findings)
+    entries = [
+        {
+            "file": fp[0],
+            "category": fp[1],
+            "function": fp[2],
+            "snippet": fp[3],
+            "count": count,
+        }
+        for fp, count in sorted(counts.items())
+    ]
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps({"version": 1, "entries": entries}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def filter_findings_against_baseline(
+    findings: list[ScanFinding],
+    baseline_path: str,
+) -> list[ScanFinding]:
+    """Return only findings not already recorded in *baseline_path*."""
+    raw = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+    entries = raw.get("entries", []) if isinstance(raw, dict) else []
+    budget: Counter[tuple[str, str, str, str]] = Counter()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        fp = (
+            str(entry.get("file", "")),
+            str(entry.get("category", "")),
+            str(entry.get("function", "")),
+            str(entry.get("snippet", "")),
+        )
+        budget[fp] += int(entry.get("count", 1))
+
+    remaining: list[ScanFinding] = []
+    for finding in findings:
+        fp = _finding_fingerprint(finding)
+        if budget[fp] > 0:
+            budget[fp] -= 1
+            continue
+        remaining.append(finding)
+    return remaining

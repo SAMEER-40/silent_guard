@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import traceback
-from fnmatch import fnmatch
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
+from fnmatch import fnmatch
 from typing import Any
-
 
 # ── Enumerations ─────────────────────────────────────────────────────
 
@@ -72,6 +71,7 @@ class GuardEvent:
     location: SourceLocation
     stack_summary: list[str] = field(default_factory=list)
     details: dict[str, Any] = field(default_factory=dict)
+    count: int = 1
 
     @property
     def kind_label(self) -> str:
@@ -119,6 +119,10 @@ class GuardConfig:
     disabled_event_categories: list[str] = field(default_factory=list)
     disabled_scan_categories: list[str] = field(default_factory=list)
     min_confidence: Confidence = Confidence.LOW
+
+    # Runtime scoping & noise control
+    thread_local: bool = False
+    deduplicate_events: bool = True
 
     # Output
     report_format: str = "terminal"
@@ -196,12 +200,34 @@ def capture_stack_summary(skip_frames: int = 2, max_frames: int = 8) -> list[str
     return [f"  {fr.filename}:{fr.lineno} in {fr.name}" for fr in relevant]
 
 
+def location_from_stack_summary(stack: list[str]) -> SourceLocation:
+    """Extract the immediate caller ``SourceLocation`` from a stack summary."""
+    if not stack:
+        return SourceLocation()
+    entry = stack[-1].strip()
+    if " in " not in entry:
+        return SourceLocation()
+    file_and_line, funcname = entry.rsplit(" in ", 1)
+    if ":" not in file_and_line:
+        return SourceLocation(function=funcname or None)
+    filepath, line_str = file_and_line.rsplit(":", 1)
+    try:
+        lineno = int(line_str)
+    except ValueError:
+        return SourceLocation(file=file_and_line or None, function=funcname or None)
+    return SourceLocation(
+        file=filepath or None,
+        line=lineno,
+        function=funcname or None,
+    )
+
+
 # ── Formatting helpers ───────────────────────────────────────────────
 
 
 def format_timestamp(ts: float) -> str:
     """Format an epoch timestamp for human display (UTC)."""
-    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    dt = datetime.fromtimestamp(ts, tz=UTC)
     return dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 

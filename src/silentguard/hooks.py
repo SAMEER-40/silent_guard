@@ -16,10 +16,11 @@ import asyncio
 import inspect
 import sys
 import threading
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from types import FrameType
+
     from .core import GuardSession
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -84,6 +85,7 @@ _trace_backend: str | None = None
 
 _HAS_MONITORING = hasattr(sys, "monitoring")
 _MONITORING_TOOL_ID = getattr(sys.monitoring, "PROFILER_ID", 2) if _HAS_MONITORING else 0
+_active_monitoring_tool_id: int | None = None
 _monitoring_active: bool = False
 
 _CO_ASYNC_FRAME_FLAGS = inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
@@ -163,13 +165,33 @@ def _monitoring_pop(code: Any) -> _MonitoringFrame | None:
     state = _ensure_monitoring_state()
     if not state.stack:
         return None
-    frame = state.stack.pop()
+    if state.stack[-1].code is code:
+        frame = state.stack.pop()
+    else:
+        match_idx: int | None = None
+        for idx in range(len(state.stack) - 1, -1, -1):
+            if state.stack[idx].code is code:
+                match_idx = idx
+                break
+        if match_idx is None:
+            return None
+        frame = state.stack.pop(match_idx)
     lst = state.by_code.get(frame.code)
     if lst:
-        lst.pop()
+        for idx in range(len(lst) - 1, -1, -1):
+            if lst[idx] is frame:
+                lst.pop(idx)
+                break
         if not lst:
             state.by_code.pop(frame.code, None)
     return frame
+
+
+def _is_test_exception_context_exit(filename: str | None, funcname: str | None) -> bool:
+    if funcname != "__exit__" or not filename:
+        return False
+    norm = filename.replace("\\", "/")
+    return "/_pytest/" in norm or norm.endswith("/unittest/case.py")
 
 
 def _monitoring_parent_id() -> int | None:
@@ -240,6 +262,17 @@ def _local_trace(frame: FrameType, event: str, arg: Any) -> Any:
 
         state.waiting_children.pop(frame_id, None)
 
+        if arg is True and parent_frame_id is not None and _is_test_exception_context_exit(
+            filename, funcname
+        ):
+            state.frame_exception_types.pop(parent_frame_id, None)
+            with _trace_lock:
+                for session in _trace_sessions.values():
+                    try:
+                        session.clear_pending_exception(parent_frame_id)
+                    except Exception:
+                        pass
+
         exc_type_name = state.frame_exception_types.pop(frame_id, None)
         if exc_type_name is not None:
             with _trace_lock:
@@ -278,12 +311,12 @@ def _local_trace(frame: FrameType, event: str, arg: Any) -> Any:
     return _local_trace
 
 
-def _monitoring_on_start(code: Any, offset: int) -> None:
+def _monitoring_on_start(code: Any, offset: int) -> Any:
     _ = offset
     if not _trace_sessions:
-        return
+        return None
     if "/silentguard/" in code.co_filename.replace("\\", "/"):
-        return
+        return getattr(sys.monitoring, "DISABLE", None)
 
     frame = _monitoring_enter(code)
     if code.co_flags & _CO_ASYNC_FRAME_FLAGS:
@@ -293,6 +326,7 @@ def _monitoring_on_start(code: Any, offset: int) -> None:
                     session.handle_asyncio_frame_enter(frame.frame_id)
                 except Exception:
                     pass
+    return None
 
 
 def _monitoring_on_raise(code: Any, offset: int, exc: Any) -> None:
@@ -360,6 +394,16 @@ def _monitoring_on_return(code: Any, offset: int, value: Any) -> None:
                 pass
 
     state.waiting_children.pop(frame.frame_id, None)
+    if value is True and _is_test_exception_context_exit(frame.filename, frame.funcname):
+        parent_id = _monitoring_parent_id()
+        if parent_id is not None:
+            state.frame_exception_types.pop(parent_id, None)
+            with _trace_lock:
+                for session in _trace_sessions.values():
+                    try:
+                        session.clear_pending_exception(parent_id)
+                    except Exception:
+                        pass
     exc_type_name = state.frame_exception_types.pop(frame.frame_id, None)
 
     if exc_type_name is not None:
@@ -525,33 +569,64 @@ def _uninstall_asyncio_hooks() -> None:
     _asyncio_hooks_installed = False
 
 
+def _acquire_monitoring_tool_id() -> int | None:
+    candidates: list[int] = []
+    for attr in ("PROFILER_ID", "DEBUGGER_ID"):
+        val = getattr(sys.monitoring, attr, None)
+        if isinstance(val, int) and val not in candidates:
+            candidates.append(val)
+    for fallback in (2, 3, 4, 5, 0):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    for tid in candidates:
+        try:
+            if getattr(sys.monitoring, "get_tool", lambda _t: None)(tid) is not None:
+                continue
+        except Exception:
+            pass
+        try:
+            sys.monitoring.use_tool_id(tid, "silentguard")
+            return tid
+        except Exception:
+            continue
+    return None
+
+
 def _install_trace() -> None:
     """Install the global + per-frame trace functions."""
     global _original_trace
     global _trace_backend
     global _monitoring_active
+    global _active_monitoring_tool_id
 
     if _HAS_MONITORING and hasattr(sys.monitoring.events, "RAISE"):
-        try:
-            sys.monitoring.use_tool_id(_MONITORING_TOOL_ID, "silentguard")
-            sys.monitoring.register_callback(_MONITORING_TOOL_ID, sys.monitoring.events.PY_START, _monitoring_on_start)
-            sys.monitoring.register_callback(_MONITORING_TOOL_ID, sys.monitoring.events.RAISE, _monitoring_on_raise)
-            sys.monitoring.register_callback(_MONITORING_TOOL_ID, sys.monitoring.events.RERAISE, _monitoring_on_raise)
-            sys.monitoring.register_callback(_MONITORING_TOOL_ID, sys.monitoring.events.PY_RETURN, _monitoring_on_return)
-            sys.monitoring.register_callback(_MONITORING_TOOL_ID, sys.monitoring.events.PY_UNWIND, _monitoring_on_return)
-            event_set = (
-                sys.monitoring.events.PY_START
-                | sys.monitoring.events.RAISE
-                | sys.monitoring.events.RERAISE
-                | sys.monitoring.events.PY_RETURN
-                | sys.monitoring.events.PY_UNWIND
-            )
-            sys.monitoring.set_events(_MONITORING_TOOL_ID, event_set)
-            _trace_backend = "monitoring"
-            _monitoring_active = True
-        except Exception:
-            _monitoring_active = False
-            _trace_backend = None
+        tool_id = _acquire_monitoring_tool_id()
+        if tool_id is not None:
+            try:
+                sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_START, _monitoring_on_start)
+                sys.monitoring.register_callback(tool_id, sys.monitoring.events.RAISE, _monitoring_on_raise)
+                sys.monitoring.register_callback(tool_id, sys.monitoring.events.RERAISE, _monitoring_on_raise)
+                sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_RETURN, _monitoring_on_return)
+                sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_UNWIND, _monitoring_on_return)
+                event_set = (
+                    sys.monitoring.events.PY_START
+                    | sys.monitoring.events.RAISE
+                    | sys.monitoring.events.RERAISE
+                    | sys.monitoring.events.PY_RETURN
+                    | sys.monitoring.events.PY_UNWIND
+                )
+                sys.monitoring.set_events(tool_id, event_set)
+                _active_monitoring_tool_id = tool_id
+                _trace_backend = "monitoring"
+                _monitoring_active = True
+            except Exception:
+                try:
+                    sys.monitoring.free_tool_id(tool_id)
+                except Exception:
+                    pass
+                _active_monitoring_tool_id = None
+                _monitoring_active = False
+                _trace_backend = None
 
     if _trace_backend != "monitoring":
         _original_trace = sys.gettrace()
@@ -567,18 +642,21 @@ def _uninstall_trace() -> None:
     global _original_trace
     global _trace_backend
     global _monitoring_active
+    global _active_monitoring_tool_id
 
     if _trace_backend == "monitoring" and _monitoring_active:
+        tool_id = _MONITORING_TOOL_ID if _active_monitoring_tool_id is None else _active_monitoring_tool_id
         try:
-            sys.monitoring.set_events(_MONITORING_TOOL_ID, 0)
-            sys.monitoring.register_callback(_MONITORING_TOOL_ID, sys.monitoring.events.PY_START, None)
-            sys.monitoring.register_callback(_MONITORING_TOOL_ID, sys.monitoring.events.RAISE, None)
-            sys.monitoring.register_callback(_MONITORING_TOOL_ID, sys.monitoring.events.RERAISE, None)
-            sys.monitoring.register_callback(_MONITORING_TOOL_ID, sys.monitoring.events.PY_RETURN, None)
-            sys.monitoring.register_callback(_MONITORING_TOOL_ID, sys.monitoring.events.PY_UNWIND, None)
-            sys.monitoring.free_tool_id(_MONITORING_TOOL_ID)
+            sys.monitoring.set_events(tool_id, 0)
+            sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_START, None)
+            sys.monitoring.register_callback(tool_id, sys.monitoring.events.RAISE, None)
+            sys.monitoring.register_callback(tool_id, sys.monitoring.events.RERAISE, None)
+            sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_RETURN, None)
+            sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_UNWIND, None)
+            sys.monitoring.free_tool_id(tool_id)
         except Exception:
             pass
+        _active_monitoring_tool_id = None
         _monitoring_active = False
         _trace_backend = None
 

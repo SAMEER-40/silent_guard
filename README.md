@@ -26,14 +26,18 @@ pip install silentguard
 ```python
 from silentguard import guard
 
-@guard()
+@guard
 def process_data():
     try:
         result = risky_operation()
     except Exception:
         pass  # SilentGuard flags this
-    
+
     os.environ["API_KEY"] = "secret"  # flagged
+
+@guard(detect_file_io=False)
+async def fetch_data():
+    ...
 ```
 
 ### As a Context Manager
@@ -58,19 +62,27 @@ silentguard guard my_package.module
 
 # Lower overhead (disable trace hook)
 silentguard guard my_script.py --no-trace
+
+# Propagate non-zero exit codes from target script
+silentguard guard my_script.py --strict-exit
 ```
 
-### CLI — Static Audit
+### CLI — Static Audit & CI
 
 ```bash
-# Scan a file
+# Scan a file or directory
 silentguard audit app.py
-
-# Scan a directory
-silentguard audit src/
-
-# Output as HTML
 silentguard audit src/ --format html --output audit.html
+
+# Create/use a baseline for incremental adoption
+silentguard audit src/ --update-baseline .silentguard-baseline.json
+silentguard audit src/ --baseline .silentguard-baseline.json --fail-on high
+
+# Emit SARIF for GitHub Code Scanning
+silentguard ci src/ --output silentguard.sarif --fail-on high
+
+# Scaffold .silentguardrc (and optional GitHub Actions workflow with --ci)
+silentguard init --ci
 ```
 
 ### CLI — Run Tests
@@ -92,29 +104,48 @@ silentguard test --format markdown --output test_report.md
 # Directly with pytest (plugin auto-discovered)
 pytest --silentguard
 
-# With format options
-pytest --silentguard --sg-format=html --sg-output=report.html
+# With format & failure threshold options
+pytest --silentguard --sg-format=sarif --sg-output=report.sarif --sg-fail-on=high
+```
+
+You can also opt individual tests in/out or inspect events directly with the `silentguard` fixture:
+
+```python
+import pytest
+
+@pytest.mark.silentguard
+def test_with_marker():
+    ...
+
+@pytest.mark.no_silentguard
+def test_excluded():
+    ...
+
+def test_pure_function(silentguard):
+    assert my_pure_function() == 42
+    assert silentguard.events == []
 ```
 
 ## What It Detects
 
 | Category | Detection Method | Confidence |
 |---|---|---|
-| **Suppressed exceptions** | `sys.monitoring` (3.12+) or `sys.settrace` fallback (3.11) | HIGH for broad `except Exception`, MEDIUM for specific types, skips control-flow (`StopIteration`, etc.) |
+| **Suppressed exceptions** | `sys.monitoring` (3.12+) or `sys.settrace` fallback (3.11) | HIGH for `Exception`/`BaseException`, MEDIUM for specific types, skips control-flow & `pytest.raises` |
 | **File I/O** | `sys.addaudithook` — `open` events | HIGH for writes, MEDIUM for reads |
 | **Network calls** | `sys.addaudithook` — `socket.connect`, `socket.getaddrinfo` | HIGH |
 | **Subprocess execution** | `sys.addaudithook` — `subprocess.Popen`, `os.system` | HIGH |
 | **Env variable mutation** | `sys.addaudithook` — `os.putenv`, `os.unsetenv` | HIGH |
 | **Thread spawning** | `sys.addaudithook` — `_thread.start_new_thread` | MEDIUM |
+| **Asyncio side effects** | Async frame tracking + event-loop/task hooks | HIGH for `time.sleep`/`socket`/`subprocess` in async, MEDIUM for sync `open`/task/loop APIs |
 | **Global state mutation** | AST analysis — `global` statements | MEDIUM (audit only) |
 
 ### Static Audit (AST-based)
 
-The `audit` command performs additional best-effort checks:
+The `audit` and `ci` commands perform best-effort static checks (with `# silentguard: ignore` inline suppression):
 
 - Bare `except:` clauses
-- Broad `except Exception:` with silent bodies (`pass` / `...`)
-- Calls to `exec()`, `eval()`, `os.system()`, `subprocess.*`
+- Broad `except Exception:` / `except BaseException:` (including tuple handlers) with silent bodies (`pass` / `...` / docstring)
+- Calls to `exec()`, `eval()`, `compile()`, `os.system()`, `os.popen()`, `subprocess.*` (including import aliases)
 - `global` statements indicating module state mutation
 - Imports of networking modules (`socket`, `requests`, etc.)
 
@@ -125,10 +156,40 @@ The `audit` command performs additional best-effort checks:
 | `terminal` | Interactive development (default, Rich-powered) |
 | `markdown` | Issue trackers, PR comments, postmortems |
 | `html` | Self-contained single-file reports for sharing |
+| `sarif` | GitHub Code Scanning and CI pipelines (`2.1.0`) |
 
 ## Configuration
 
-All detection categories can be toggled:
+SilentGuard automatically discovers `.silentguardrc` (TOML) walking upward from the working directory (or run `silentguard init` to generate one):
+
+```toml
+[runtime]
+detect_suppressed_exceptions = true
+detect_file_io = true
+detect_network = true
+detect_subprocess = true
+detect_env_mutation = true
+detect_threading = true
+detect_asyncio = true
+thread_local = false
+deduplicate_events = true
+
+[filters]
+ignore_file_patterns = ["tests/*"]
+ignore_function_patterns = []
+allowed_file_patterns = [".log", "/tmp/"]
+allowed_network_hosts = ["localhost"]
+min_confidence = "low"
+
+[categories]
+disabled_events = []
+disabled_scan = []
+
+[output]
+report_format = "terminal"
+```
+
+All options can also be passed to `@guard(...)` or `with guard(...)`:
 
 ```python
 from silentguard import guard
@@ -155,12 +216,13 @@ def my_function():
 silentguard/
 ├── __init__.py          # Public API
 ├── __version__.py       # Version metadata
+├── config.py            # .silentguardrc discovery, overrides & baseline filtering
 ├── core.py              # GuardSession + SourceScanner
-├── decorators.py        # @guard() decorator / context manager
-├── hooks.py             # sys.addaudithook + sys.settrace management
-├── reporter.py          # Terminal / Markdown / HTML formatters
-├── cli.py               # Click CLI
-├── pytest_plugin.py     # pytest plugin (auto-discovered)
+├── decorators.py        # @guard / @guard() decorator & context manager
+├── hooks.py             # sys.addaudithook, sys.monitoring / sys.settrace, asyncio hooks
+├── reporter.py          # Terminal / Markdown / HTML / SARIF formatters
+├── cli.py               # Click CLI (guard, audit, test, ci, init)
+├── pytest_plugin.py     # pytest plugin, markers, and silentguard fixture
 └── utils.py             # Shared data structures and helpers
 ```
 
@@ -187,7 +249,7 @@ For this workload, `sys.monitoring` is roughly **65x faster than `sys.settrace`*
 
 - **Suppressed exceptions:** Cannot distinguish between intentional handling (e.g. `try: d[k] except KeyError: default`) and genuine suppression. Mitigated by confidence levels.
 - **Global state mutation at runtime:** Not detected beyond environment variables. The AST scanner catches `global` statements but cannot track arbitrary attribute mutations.
-- **Asyncio side effects:** Limited to thread-spawning detection. Full coroutine-level instrumentation is out of scope for v1.
+- **Asyncio side effects:** Covers blocking `time.sleep`, sync `open()`, `socket.connect`, `subprocess`, task creation, and loop manipulation inside coroutine frames; external C extensions remain outside audit hooks.
 - **Indirect network calls:** Calls through C extensions or FFI that bypass Python's socket layer are invisible to audit hooks.
 - **File I/O noise:** Python's own import machinery triggers `open` events. SilentGuard filters `.pyc`/`.pyo`/`.so` files and its own internals, but some noise may remain.
 
@@ -201,8 +263,8 @@ For this workload, `sys.monitoring` is roughly **65x faster than `sys.settrace`*
 
 ```bash
 # Clone and install in editable mode
-git clone https://github.com/your-org/silentguard.git
-cd silentguard
+git clone https://github.com/SAMEER-40/silent_guard.git
+cd silent_guard
 pip install -e ".[dev]"
 
 # Run tests

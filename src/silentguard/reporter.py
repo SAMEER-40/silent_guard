@@ -8,6 +8,7 @@ import os
 from abc import ABC, abstractmethod
 from typing import Any
 
+from .__version__ import __version__
 from .utils import Confidence, GuardEvent, ScanFinding, format_timestamp
 
 
@@ -77,7 +78,7 @@ class TerminalReporter(BaseReporter):
 
         for idx, ev in enumerate(events, 1):
             style = _CONF_STYLE.get(ev.confidence, "")
-            table.add_row(str(idx), ev.kind_label, f"[{style}]{ev.confidence_label}[/]", ev.description, str(ev.location))
+            table.add_row(str(idx), ev.kind_label, f"[{style}]{ev.confidence_label}[/]", _event_desc(ev), str(ev.location))
 
         console.print(table)
 
@@ -153,7 +154,7 @@ class MarkdownReporter(BaseReporter):
         lines.append("|---|------|------------|-------------|----------|")
         for idx, ev in enumerate(events, 1):
             loc = str(ev.location).replace("|", "\\|")
-            desc = ev.description.replace("|", "\\|")
+            desc = _event_desc(ev).replace("|", "\\|")
             lines.append(f"| {idx} | {ev.kind_label} | {ev.confidence_label} | {desc} | {loc} |")
 
         lines.append("\n## Details\n")
@@ -162,7 +163,7 @@ class MarkdownReporter(BaseReporter):
             lines.append(f"- **Confidence:** {ev.confidence_label}")
             lines.append(f"- **Time:** {format_timestamp(ev.timestamp)}")
             lines.append(f"- **Location:** {ev.location}")
-            lines.append(f"- **Description:** {ev.description}")
+            lines.append(f"- **Description:** {_event_desc(ev)}")
             if ev.stack_summary:
                 lines.append("\n```")
                 lines.extend(ev.stack_summary)
@@ -320,7 +321,7 @@ class HtmlReporter(BaseReporter):
                 parts.append(
                     f"<tr><td>{idx}</td><td>{e(ev.kind_label)}</td>"
                     f'<td><span class="badge {badge_cls}">{ev.confidence_label}</span></td>'
-                    f"<td>{e(ev.description)}</td><td>{e(str(ev.location))}</td></tr>"
+                    f"<td>{e(_event_desc(ev))}</td><td>{e(str(ev.location))}</td></tr>"
                 )
             parts.append("</table>")
 
@@ -361,12 +362,27 @@ class SarifReporter(BaseReporter):
     def report(self, events: list[GuardEvent], summary: dict[str, Any], output_path: str | None = None) -> str:
         _ = summary
         results: list[dict[str, Any]] = []
+        rules_by_id: dict[str, dict[str, Any]] = {}
         for ev in events:
+            rule_id = f"runtime/{ev.kind.value}"
+            if rule_id not in rules_by_id:
+                rules_by_id[rule_id] = {
+                    "id": rule_id,
+                    "name": ev.kind_label,
+                    "shortDescription": {"text": f"Runtime side effect: {ev.kind_label}"},
+                }
+            props: dict[str, Any] = {
+                "confidence": ev.confidence.value,
+                "kind": ev.kind.value,
+                "occurrences": ev.count,
+            }
+            if ev.stack_summary:
+                props["stack"] = ev.stack_summary
             result: dict[str, Any] = {
-                "ruleId": f"runtime/{ev.kind.value}",
+                "ruleId": rule_id,
                 "level": _sarif_level_from_confidence(ev.confidence),
-                "message": {"text": ev.description},
-                "properties": {"confidence": ev.confidence.value, "kind": ev.kind.value},
+                "message": {"text": _event_desc(ev)},
+                "properties": props,
             }
             if ev.location.file:
                 result["locations"] = [{
@@ -376,16 +392,24 @@ class SarifReporter(BaseReporter):
                     }
                 }]
             results.append(result)
-        content = json.dumps(_sarif_doc(results), indent=2)
+        content = json.dumps(_sarif_doc(results, list(rules_by_id.values())), indent=2)
         self._write(content, output_path)
         return content
 
     def report_scan(self, findings: list[ScanFinding], output_path: str | None = None) -> str:
         results: list[dict[str, Any]] = []
+        rules_by_id: dict[str, dict[str, Any]] = {}
         for finding in findings:
+            rule_id = f"scan/{finding.category}"
+            if rule_id not in rules_by_id:
+                rules_by_id[rule_id] = {
+                    "id": rule_id,
+                    "name": finding.category,
+                    "shortDescription": {"text": f"Static audit finding: {finding.category}"},
+                }
             results.append(
                 {
-                    "ruleId": f"scan/{finding.category}",
+                    "ruleId": rule_id,
                     "level": _sarif_level_from_confidence(finding.confidence),
                     "message": {"text": finding.description},
                     "locations": [{
@@ -397,7 +421,7 @@ class SarifReporter(BaseReporter):
                     "properties": {"confidence": finding.confidence.value, "category": finding.category},
                 }
             )
-        content = json.dumps(_sarif_doc(results), indent=2)
+        content = json.dumps(_sarif_doc(results, list(rules_by_id.values())), indent=2)
         self._write(content, output_path)
         return content
 
@@ -418,6 +442,12 @@ def create_reporter(name: str) -> BaseReporter:
     return cls()
 
 
+def _event_desc(ev: GuardEvent) -> str:
+    if ev.count > 1:
+        return f"{ev.description} (×{ev.count})"
+    return ev.description
+
+
 def _sarif_level_from_confidence(confidence: Confidence) -> str:
     if confidence == Confidence.HIGH:
         return "error"
@@ -426,9 +456,19 @@ def _sarif_level_from_confidence(confidence: Confidence) -> str:
     return "note"
 
 
-def _sarif_doc(results: list[dict[str, Any]]) -> dict[str, Any]:
+def _sarif_doc(
+    results: list[dict[str, Any]],
+    rules: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    driver: dict[str, Any] = {
+        "name": "SilentGuard",
+        "version": __version__,
+        "informationUri": "https://github.com/SAMEER-40/silent_guard",
+    }
+    if rules:
+        driver["rules"] = rules
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
-        "runs": [{"tool": {"driver": {"name": "SilentGuard", "informationUri": "https://github.com"}}, "results": results}],
+        "runs": [{"tool": {"driver": driver}, "results": results}],
     }

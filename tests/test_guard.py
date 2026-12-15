@@ -8,14 +8,12 @@ import subprocess
 import tempfile
 import textwrap
 import time
-import threading
 
 import pytest
 
 from silentguard.core import GuardConfig, GuardSession, SourceScanner
 from silentguard.decorators import guard
 from silentguard.utils import Confidence, EventKind
-
 
 # ═══════════════════════════════════════════════════════════════════════
 #  Helpers
@@ -158,6 +156,15 @@ class TestSuppressedExceptions:
         suppressed = [e for e in events if e.kind == EventKind.SUPPRESSED_EXCEPTION]
         assert len(suppressed) == 0
 
+    def test_pytest_raises_not_flagged_as_suppressed(self):
+        def target():
+            with pytest.raises(ValueError):
+                raise ValueError("expected")
+
+        events = _run_guarded(target)
+        suppressed = [e for e in events if e.kind == EventKind.SUPPRESSED_EXCEPTION]
+        assert suppressed == []
+
 
 # ═══════════════════════════════════════════════════════════════════════
 #  Environment variable mutation
@@ -222,6 +229,50 @@ class TestGuardDecorator:
         events = session.events
         suppressed = [e for e in events if e.kind == EventKind.SUPPRESSED_EXCEPTION]
         assert len(suppressed) >= 1
+
+    def test_decorator_without_parentheses(self):
+        @guard
+        def add(a, b):
+            return a + b
+
+        assert add(2, 3) == 5
+
+    def test_decorator_non_callable_positional_raises(self):
+        with pytest.raises(TypeError, match="expected a callable"):
+            guard(123)
+
+    def test_decorator_writes_output_path(self, tmp_path):
+        out = tmp_path / "decorator_report.md"
+        key = "_SILENTGUARD_DEC_OUT_TEST"
+
+        @guard(report_format="markdown", output_path=str(out))
+        def mutate():
+            os.environ[key] = "1"
+
+        try:
+            mutate()
+            assert out.exists()
+            assert key in out.read_text(encoding="utf-8")
+        finally:
+            os.environ.pop(key, None)
+
+    def test_async_decorator_captures_events(self, tmp_path):
+        out = tmp_path / "async_report.md"
+        key = "_SILENTGUARD_ASYNC_DEC_TEST"
+
+        @guard(report_format="markdown", output_path=str(out))
+        async def async_mutate():
+            await asyncio.sleep(0)
+            os.environ[key] = "1"
+            return "ok"
+
+        try:
+            result = asyncio.run(async_mutate())
+            assert result == "ok"
+            assert out.exists()
+            assert key in out.read_text(encoding="utf-8")
+        finally:
+            os.environ.pop(key, None)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -304,6 +355,19 @@ class TestAsyncioInstrumentation:
         events = _run_guarded(target, detect_asyncio=False)
         asyncio_events = [e for e in events if e.kind == EventKind.ASYNCIO_SIDE_EFFECT]
         assert asyncio_events == []
+
+    def test_blocking_subprocess_in_async_detected(self):
+        async def target_async():
+            import sys as _sys
+
+            subprocess.run([_sys.executable, "-c", "pass"], check=True)
+
+        def target():
+            asyncio.run(target_async())
+
+        events = _run_guarded(target)
+        asyncio_events = [e for e in events if e.kind == EventKind.ASYNCIO_SIDE_EFFECT]
+        assert any("Blocking subprocess inside async" in e.description for e in asyncio_events)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -405,6 +469,28 @@ class TestSourceScanner:
                 pass
         """)
         assert findings == []
+
+    def test_aliased_dangerous_calls_detected(self):
+        findings = self._scan_source("""
+            import subprocess as sp
+            from os import system as run_cmd
+            from subprocess import run
+
+            sp.run(["echo", "1"])
+            run(["echo", "2"])
+            run_cmd("echo 3")
+        """)
+        dangerous = [f for f in findings if f.category == "dangerous_call"]
+        assert len(dangerous) == 3
+
+    def test_tuple_broad_except_and_docstring_body(self):
+        findings = self._scan_source('''
+            try:
+                pass
+            except (ValueError, Exception):
+                """ignored"""
+        ''')
+        assert any(f.category == "silent_broad_except" for f in findings)
 
     def test_ignore_function_patterns(self):
         scanner = SourceScanner(GuardConfig(ignore_function_patterns=["ignore_me"]))

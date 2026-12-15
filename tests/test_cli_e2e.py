@@ -127,6 +127,21 @@ class TestCliGuardCommand:
         assert result.exit_code == 0
         assert "Target raised an unhandled exception" in result.output
 
+    def test_guard_strict_exit_propagates_code(self, tmp_path):
+        script = tmp_path / "exit_strict.py"
+        _write_file(
+            str(script),
+            """
+            import sys
+            sys.exit(3)
+            """,
+        )
+        runner = CliRunner()
+        result = runner.invoke(
+            app, ["guard", str(script), "--format", "markdown", "--strict-exit"]
+        )
+        assert result.exit_code == 3
+
 
 class TestCliAuditCommand:
     def test_audit_terminal_format(self):
@@ -140,6 +155,54 @@ class TestCliAuditCommand:
         result = runner.invoke(app, ["audit", "examples/risky_example.py", "--format", "markdown"])
         assert result.exit_code == 0
         assert "# SilentGuard Audit Report" in result.output
+
+    def test_audit_baseline_filters_existing_findings(self, tmp_path):
+        src = tmp_path / "legacy.py"
+        src.write_text("try:\n    pass\nexcept:\n    pass\n", encoding="utf-8")
+        baseline = tmp_path / ".silentguard-baseline.json"
+
+        runner = CliRunner()
+        res_create = runner.invoke(
+            app, ["audit", str(src), "--update-baseline", str(baseline)]
+        )
+        assert res_create.exit_code == 0
+        assert baseline.exists()
+
+        res_clean = runner.invoke(
+            app,
+            [
+                "audit",
+                str(src),
+                "--baseline",
+                str(baseline),
+                "--format",
+                "markdown",
+                "--fail-on",
+                "high",
+            ],
+        )
+        assert res_clean.exit_code == 0
+        assert "Findings:** 0" in res_clean.output
+
+        src.write_text(
+            "try:\n    pass\nexcept:\n    pass\n\neval('1+1')\n",
+            encoding="utf-8",
+        )
+        res_new = runner.invoke(
+            app,
+            [
+                "audit",
+                str(src),
+                "--baseline",
+                str(baseline),
+                "--format",
+                "markdown",
+                "--fail-on",
+                "high",
+            ],
+        )
+        assert res_new.exit_code == 1
+        assert "Findings:** 1" in res_new.output
 
     def test_audit_html_format(self):
         runner = CliRunner()
@@ -348,3 +411,41 @@ class TestCliCiCommand:
         runner = CliRunner()
         result = runner.invoke(app, ["ci", str(src), "--output", str(out), "--fail-on", "high"])
         assert result.exit_code == 1
+
+
+class TestCliInitCommand:
+    def test_init_creates_config_and_workflow(self, tmp_path):
+        runner = CliRunner()
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(tmp_path)
+            result = runner.invoke(app, ["init", "--ci"])
+            assert result.exit_code == 0
+            assert (tmp_path / ".silentguardrc").exists()
+            assert (tmp_path / ".github" / "workflows" / "silentguard.yml").exists()
+
+            # Second run without --force preserves existing files
+            result2 = runner.invoke(app, ["init", "--ci"])
+            assert result2.exit_code == 0
+            assert "already exists" in result2.output
+        finally:
+            os.chdir(old_cwd)
+
+    def test_audit_respects_output_format_from_config(self, tmp_path):
+        (tmp_path / ".silentguardrc").write_text(
+            '[output]\nreport_format = "markdown"\n',
+            encoding="utf-8",
+        )
+        src = tmp_path / "app.py"
+        src.write_text("try:\n    pass\nexcept:\n    pass\n", encoding="utf-8")
+
+        runner = CliRunner()
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(tmp_path)
+            result = runner.invoke(app, ["audit", str(src)])
+        finally:
+            os.chdir(old_cwd)
+
+        assert result.exit_code == 0
+        assert "# SilentGuard Audit Report" in result.output

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import json
+import os
 import tempfile
 import time
 
@@ -23,7 +23,6 @@ from silentguard.utils import (
     ScanFinding,
     SourceLocation,
 )
-
 
 # ═══════════════════════════════════════════════════════════════════════
 #  Fixtures
@@ -233,7 +232,10 @@ class TestSarifReporter:
         text = r.report(_make_events(), _make_summary())
         data = json.loads(text)
         assert data["version"] == "2.1.0"
-        assert data["runs"][0]["tool"]["driver"]["name"] == "SilentGuard"
+        driver = data["runs"][0]["tool"]["driver"]
+        assert driver["name"] == "SilentGuard"
+        assert "SAMEER-40/silent_guard" in driver["informationUri"]
+        assert "rules" in driver
         assert len(data["runs"][0]["results"]) >= 1
 
     def test_report_scan_sarif(self):

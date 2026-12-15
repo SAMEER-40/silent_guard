@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import types
-
 from silentguard.core import GuardConfig, GuardSession
 from silentguard.utils import Confidence, EventKind, GuardEvent, SourceLocation
 
@@ -213,4 +211,74 @@ def test_record_event_filters_by_category_confidence_and_patterns():
             location=SourceLocation(file="x.py", function="f"),
         )
     )
+    assert session.events == []
+
+
+def test_location_parsed_from_stack_summary(monkeypatch):
+    session = GuardSession()
+    session._active = True
+    monkeypatch.setattr(
+        "silentguard.core.capture_stack_summary",
+        lambda skip_frames=4: [r"  C:\repo\app.py:42 in worker"],
+    )
+
+    session._on_env_mutation("os.putenv", ("K", "V"))
+    assert len(session.events) == 1
+    loc = session.events[0].location
+    assert loc.file == r"C:\repo\app.py"
+    assert loc.line == 42
+    assert loc.function == "worker"
+
+
+def test_event_deduplication_counts_occurrences(monkeypatch):
+    session = GuardSession()
+    session._active = True
+    monkeypatch.setattr(
+        "silentguard.core.capture_stack_summary",
+        lambda skip_frames=4: ["  app.py:10 in loop"],
+    )
+
+    session._on_env_mutation("os.putenv", ("DUP_KEY", "1"))
+    session._on_env_mutation("os.putenv", ("DUP_KEY", "1"))
+    session._on_env_mutation("os.putenv", ("DUP_KEY", "1"))
+
+    assert len(session.events) == 1
+    assert session.events[0].count == 3
+    assert session.summary()["total_occurrences"] == 3
+
+
+def test_thread_local_scoping_ignores_other_threads(monkeypatch):
+    import threading
+
+    session = GuardSession(GuardConfig(thread_local=True))
+    session._active = True
+    session._owner_thread_id = threading.get_ident()
+    monkeypatch.setattr(
+        "silentguard.core.capture_stack_summary",
+        lambda skip_frames=4: ["  app.py:20 in bg"],
+    )
+
+    def worker():
+        session.handle_audit_event("os.putenv", ("OTHER_THREAD", "1"))
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+
+    assert session.events == []
+
+    session.handle_audit_event("os.putenv", ("SAME_THREAD", "1"))
+    assert len(session.events) == 1
+
+
+def test_ignore_file_patterns_matches_opened_target_path(monkeypatch):
+    session = GuardSession(GuardConfig(ignore_file_patterns=["*.log"]))
+    session._active = True
+    monkeypatch.setattr(
+        "silentguard.core.capture_stack_summary",
+        lambda skip_frames=4: ["  app.py:12 in write_log"],
+    )
+    monkeypatch.setattr("silentguard.core.is_silentguard_frame", lambda _: False)
+
+    session._on_file_open("open", ("debug.log", "w"))
     assert session.events == []

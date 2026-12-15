@@ -26,8 +26,9 @@ import threading
 from collections.abc import Callable
 from typing import Any, Literal, TypeVar, overload
 
-from .core import GuardConfig, GuardSession
+from .core import GuardSession
 from .reporter import create_reporter
+from .utils import GuardConfig
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -55,15 +56,13 @@ class guard:
     """
 
     def __new__(cls, _func: Any = None, /, **kwargs: Any) -> Any:
-        instance = super().__new__(cls)
         if _func is not None:
             if kwargs:
                 raise TypeError("guard() accepts either a callable or keyword options, not both")
             if not callable(_func):
                 raise TypeError(f"guard() expected a callable, got {type(_func).__name__}")
-            instance.__init__()
-            return instance(_func)
-        return instance
+            return cls()(_func)
+        return super().__new__(cls)
 
     def __init__(self, _func: Any = None, /, **kwargs: Any) -> None:
         _ = _func
@@ -93,14 +92,14 @@ class guard:
                 with self._make_context():
                     return await func(*a, **kw)
 
-            return async_wrapper  # type: ignore[return-value]
+            return async_wrapper
 
         @functools.wraps(func)
         def wrapper(*a: Any, **kw: Any) -> Any:
             with self._make_context():
                 return func(*a, **kw)
 
-        return wrapper  # type: ignore[return-value]
+        return wrapper
 
     # ── Context-manager protocol ──────────────────────────────────────
 
